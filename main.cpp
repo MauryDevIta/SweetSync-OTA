@@ -31,8 +31,9 @@
 #include <ArduinoOTA.h>
 #include <esp_ota_ops.h>
 #include <HTTPUpdate.h>
+#include <mbedtls/sha1.h>
 
-#define FIRMWARE_VERSION  3.0
+#define FIRMWARE_VERSION  3.2
 // Sostituisci questo URL con il link Raw al tuo file update.json su GitHub
 #define UPDATE_JSON_URL "https://raw.githubusercontent.com/MauryDevIta/SweetSync-OTA/refs/heads/main/versione.json"
 
@@ -196,46 +197,91 @@ jjxDah2nGN59PRbxYvnKkKj9
 #define I2S_WS 7
 #define AP_ENABLE 1
 
-void setupAudio() {
-  pinMode(AP_ENABLE, OUTPUT);
-  digitalWrite(AP_ENABLE, HIGH); // Spento a riposo (active-low: risparmia batteria quando non suona)
+bool audioHwActive = false;
 
-  // L'I2C (Wire) deve già essere stato avviato in setup()
-  if (es8311_codec_init() == ESP_OK) {
-    DBG_PRINTLN("[AUDIO] ES8311 init OK!");
-  } else {
-    Serial.println("[AUDIO] ES8311 init failed!");
-  }
-  
-  es8311_set_voice_mute(false); // Assicura che non sia in muto!
-
-  i2s_config_t i2s_config = {};
-  i2s_config.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
-  i2s_config.sample_rate = 16000;
-  i2s_config.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
-  i2s_config.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
-  i2s_config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
-  i2s_config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
-  i2s_config.dma_buf_count = 4;
-  i2s_config.dma_buf_len = 128;
-  i2s_config.use_apll = false;
-  i2s_config.tx_desc_auto_clear = true;
+static i2s_config_t getI2SConfig() {
+  i2s_config_t cfg = {};
+  cfg.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX);
+  cfg.sample_rate = 16000;
+  cfg.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+  cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
+  cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  cfg.dma_buf_count = 4;
+  cfg.dma_buf_len = 128;
+  cfg.use_apll = false;
+  cfg.tx_desc_auto_clear = true;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 0)
-  i2s_config.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+  cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
 #endif
+  return cfg;
+}
 
-  i2s_pin_config_t pin_config = {
+static i2s_pin_config_t getI2SPinConfig() {
+  i2s_pin_config_t pin_cfg = {
       .mck_io_num = I2S_MCK,
       .bck_io_num = I2S_BCK,
       .ws_io_num = I2S_WS,
       .data_out_num = I2S_DOUT,
       .data_in_num = I2S_DINT
   };
-  i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL);
-  i2s_set_pin(I2S_NUM_0, &pin_config);
+  return pin_cfg;
+}
+
+void setupAudio() {
+  pinMode(AP_ENABLE, OUTPUT);
+  digitalWrite(AP_ENABLE, HIGH); // Spento a riposo (amplificatore disabilitato)
+  pinMode(I2S_MCK, OUTPUT);
+  digitalWrite(I2S_MCK, LOW);
+
+  // L'I2C (Wire) deve già essere stato avviato in setup(): metti subito ES8311 in power-down
+  if (es8311_codec_sleep() == ESP_OK) {
+    DBG_PRINTLN("[AUDIO] ES8311 sleep OK!");
+  } else {
+    Serial.println("[AUDIO] ES8311 sleep failed!");
+  }
+  audioHwActive = false;
+}
+
+void startAlarmAudio() {
+  if (audioHwActive) return;
+
+  digitalWrite(AP_ENABLE, HIGH); // Tieni l'ampli spento durante l'inizializzazione (zero pop)
+
+  i2s_config_t i2s_config = getI2SConfig();
+  i2s_pin_config_t pin_config = getI2SPinConfig();
+  if (i2s_driver_install(I2S_NUM_0, &i2s_config, 0, NULL) == ESP_OK) {
+    i2s_set_pin(I2S_NUM_0, &pin_config);
+  }
+
+  if (es8311_codec_wakeup() == ESP_OK) {
+    es8311_set_voice_mute(false);
+  } else {
+    Serial.println("[AUDIO] ES8311 wakeup failed!");
+  }
+
+  delay(25); // Breve assestamento DAC prima di abilitare l'amplificatore
+  digitalWrite(AP_ENABLE, LOW);
+  audioHwActive = true;
+}
+
+void stopAlarmAudio() {
+  if (!audioHwActive) return;
+
+  digitalWrite(AP_ENABLE, HIGH); // Spegni prima l'amplificatore FM8002E (zero pop)
+  delay(20);
+
+  es8311_codec_sleep();
+  i2s_driver_uninstall(I2S_NUM_0);
+  pinMode(I2S_MCK, OUTPUT);
+  digitalWrite(I2S_MCK, LOW);
+  audioHwActive = false;
 }
 
 void playBeepChunk(unsigned long elapsedMs) {
+  if (!audioHwActive) {
+    startAlarmAudio();
+  }
   int sampleRate = 16000;
   static float phase = 0;
   size_t bytesWritten;
@@ -291,7 +337,10 @@ const char* SERVER_URL_BASE = "https://nightcout.j-ray-pro.com/api/v1/entries.js
 #define TFT_ORANGE 0xFDA0
 #endif
 
-const unsigned long POLL_INTERVAL_MS = 60000UL;
+const unsigned long POLL_SYNC_INTERVAL_MS     = 310000UL; // 5 min + 10s dal momento di ricezione
+const unsigned long POLL_RETRY_INTERVAL_MS    = 25000UL;  // 25s retry se date non ancora aggiornato
+const unsigned long POLL_FALLBACK_INTERVAL_MS = 300000UL; // 5 min dopo 3 retry falliti
+const int           POLL_MAX_RETRIES          = 3;
 const int HTTP_TIMEOUT_MS = 10000;
 
 // ─── PIN E HARDWARE ───────────────────────────────────────────────────────────
@@ -305,11 +354,18 @@ const int HTTP_TIMEOUT_MS = 10000;
 #define INT_N_PIN 17
 FT6336U ft6336u(I2C_SDA, I2C_SCL, RST_N_PIN, INT_N_PIN);
 
+volatile bool touchIrqFlag = false;
+void IRAM_ATTR onTouchISR() {
+  touchIrqFlag = true;
+}
+
 #ifndef TFT_BL
 #define TFT_BL 38 
 #endif
 #define BACKLIGHT_CHAN 0
-#define BAT_ADC_PIN   9   // Pin ADC batteria Freenove (partitore 0.5)
+#define BAT_ADC_PIN     9     // Pin ADC batteria Freenove (partitore 0.5)
+#define BAT_DIVIDER_CAL 2.00f // Fattore di calibrazione partitore (tarabile col multimetro)
+#define POWER_DIAG_LOG  1     // Imposta a 0 dopo i test col multimetro
 
 // Soglie glicemia e Impostazioni
 int GLUCOSE_YELLOW_THRESHOLD = 180;
@@ -372,6 +428,32 @@ unsigned long touchPressStart = 0;  // Per long press privacy
 // Offline Cache
 bool isOfflineMode = false;
 
+// Variabili di stato polling sincronizzato e client TLS persistente
+unsigned long nextPollTimeMs   = 0;
+int           pollRetryCount   = 0;
+long long     lastSyncedDateMs = 0;
+WiFiClientSecure nsSecureClient;
+
+// Gestione frequenza CPU dinamica (80 MHz idle / 160 MHz sotto carico)
+extern bool lanOtaActive;
+extern bool inAPMode;
+int cpuBoostDepth = 0;
+
+void setCpuFast() {
+  if (getCpuFrequencyMhz() != 160) setCpuFrequencyMhz(160);
+}
+
+void setCpuSlow() {
+  if (!lanOtaActive && !inAPMode && cpuBoostDepth == 0 && getCpuFrequencyMhz() != 80) {
+    setCpuFrequencyMhz(80);
+  }
+}
+
+struct CpuBoostGuard {
+  CpuBoostGuard()  { cpuBoostDepth++; setCpuFast(); }
+  ~CpuBoostGuard() { if (cpuBoostDepth > 0) cpuBoostDepth--; setCpuSlow(); }
+};
+
 // Batteria & Night Mode
 float  batteryVoltage    = 0.0f;
 float  batteryPercent    = 0.0f;
@@ -383,12 +465,14 @@ unsigned long lastBatteryCheck = 0;
 unsigned long lastScreenOffMs  = 0;
 unsigned long lastNightCheck   = 0;
 const int NIGHT_BRIGHTNESS = 15;   // ~6% di 255
-const int BAT_BRIGHTNESS   = 175;  // ~69% a batteria (risparmia ~25-30mA)
-const int USB_BRIGHTNESS   = 255;  // 100% sotto carica
+const int BAT_BRIGHTNESS   = 125;  // ~49% a batteria
+const int USB_BRIGHTNESS   = 180;  // Max ~71% sotto USB per non saturare il TP4054
 
 int getNormalBrightness() { return isUsbConnected ? USB_BRIGHTNESS : BAT_BRIGHTNESS; }
 
 void checkBattery(bool forceImmediate = false);
+void turnScreenOff();
+void turnScreenOn(int targetBrightness, bool doRedraw = true);
 
 void applyPixelShift() {
   unsigned long now = millis();
@@ -423,11 +507,13 @@ unsigned long lastTouchDebounce = 0;
 String        savedWifiSSID = "";           // Credenziali Wi-Fi in RAM per riconnessione affidabile
 String        savedWifiPass = "";
 String        savedNsToken  = "";           // Token Nightscout read-only da NVS (mai hardcoded)
+bool          useApiSecretHeader = false;   // Fallback automatico se l'utente usa API_SECRET invece di ?token=
 
 // Captive Portal protetto con timeout
 String        apTempPass    = "";
 unsigned long apModeStartMs = 0;
 const unsigned long AP_TIMEOUT_MS = 5UL * 60000UL; // 5 minuti
+bool          authError401  = false;               // true se Nightscout risponde HTTP 401
 
 // ArduinoOTA On-Demand (finestra temporanea 5 min con OTP casuale)
 bool          lanOtaActive  = false;
@@ -469,7 +555,7 @@ WebServer server(80);
 DNSServer dnsServer;
 bool inAPMode = false;
 
-void fetchGlucoseData();
+void fetchGlucoseData(bool isScheduledPoll = false);
 void redrawUI();
 void drawTimeFrameButtons();
 void drawSetupScreen();
@@ -542,6 +628,14 @@ function sel(el) {
 <p>Seleziona la tua rete Wi-Fi</p>
 <div id="list">
 %NETWORKS%
+<div style="margin:24px auto 0; max-width:320px; border-top:1px solid #333; padding-top:16px; text-align:left;">
+%TOKEN_STATUS%
+<form action="/save_token" method="POST">
+<label>Oppure aggiorna solo Token Nightscout:</label>
+<input type="password" name="ns_token" maxlength="128" placeholder="Read-Only Token oppure API_SECRET" required>
+<button type="submit" style="background:#3cdc96;">Salva Solo Token</button>
+</form>
+</div>
 </div>
 <div id="pw-section">
 <form action="/save" method="POST">
@@ -549,7 +643,7 @@ function sel(el) {
 <input type="text" id="ssid-in" name="ssid" maxlength="32" readonly>
 <label>Password Wi-Fi:</label>
 <input type="password" name="pass" maxlength="63" placeholder="Password Wi-Fi (8-63 car. o vuota se aperta)">
-<label>Nightscout Read-Only Token (opzionale):</label>
+<label>Nightscout Token / API_SECRET (opzionale):</label>
 <input type="password" name="ns_token" maxlength="128" placeholder="Lascia vuoto per mantenere il token attuale">
 <button type="submit">Connetti</button>
 <button type="button" onclick="location.reload()" style="background:#444; color:#fff;">Annulla</button>
@@ -588,9 +682,62 @@ String generateRandomPass(size_t len, bool numericOnly) {
   return res;
 }
 
+String sanitizeNsToken(String raw) {
+  raw.trim();
+  String lower = raw;
+  lower.toLowerCase();
+  // Se l'utente ha incollato un URL o "?token=..." / "&token=..." / "token=..."
+  int idx = lower.indexOf("token=");
+  if (idx >= 0) {
+    raw = raw.substring(idx + 6);
+    int amp = raw.indexOf('&');
+    if (amp >= 0) raw = raw.substring(0, amp);
+    raw.trim();
+  }
+  return raw;
+}
+
+String urlEncodeParam(const String& s) {
+  static const char HEX_CHARS[] = "0123456789ABCDEF";
+  String out;
+  out.reserve(s.length() + 12);
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+    if (unreserved) {
+      out += (char)c;
+    } else {
+      out += '%';
+      out += HEX_CHARS[(c >> 4) & 0x0F];
+      out += HEX_CHARS[c & 0x0F];
+    }
+  }
+  return out;
+}
+
+String sha1HexLower(const String& input) {
+  uint8_t hash[20];
+  mbedtls_sha1_context ctx;
+  mbedtls_sha1_init(&ctx);
+  mbedtls_sha1_starts_ret(&ctx);
+  mbedtls_sha1_update_ret(&ctx, (const unsigned char*)input.c_str(), input.length());
+  mbedtls_sha1_finish_ret(&ctx, hash);
+  mbedtls_sha1_free(&ctx);
+
+  static const char HEX_LOWER[] = "0123456789abcdef";
+  char hex[41];
+  for (int i = 0; i < 20; i++) {
+    hex[i * 2]     = HEX_LOWER[(hash[i] >> 4) & 0x0F];
+    hex[i * 2 + 1] = HEX_LOWER[hash[i] & 0x0F];
+  }
+  hex[40] = '\0';
+  return String(hex);
+}
+
 String appendNsToken(const String& url) {
   if (savedNsToken.length() == 0) return url;
-  return url + (url.indexOf('?') >= 0 ? "&token=" : "?token=") + savedNsToken;
+  return url + (url.indexOf('?') >= 0 ? "&token=" : "?token=") + urlEncodeParam(savedNsToken);
 }
 
 void handleRoot() {
@@ -607,16 +754,19 @@ void handleRoot() {
     }
   }
   WiFi.scanDelete();
+  String tokenStatusHtml = savedNsToken.length() > 0
+      ? ("<div style='font-size:13px;color:#3cdc96;margin-bottom:8px;'>Stato token: IMPOSTATO (" + String(savedNsToken.length()) + " car.)</div>")
+      : "<div style='font-size:13px;color:#ffaa00;margin-bottom:8px;'>Stato token: NON IMPOSTATO</div>";
   String page = setup_html;
   page.replace("%NETWORKS%", nets);
+  page.replace("%TOKEN_STATUS%", tokenStatusHtml);
   server.send(200, "text/html", page);
 }
 
 void handleSave() {
   String ssid    = server.arg("ssid");
   String pass    = server.arg("pass");
-  String nsToken = server.arg("ns_token");
-  nsToken.trim();
+  String nsToken = sanitizeNsToken(server.arg("ns_token"));
 
   // Validazione rigorosa lunghezze input
   bool ssidValid  = (ssid.length() >= 1 && ssid.length() <= 32);
@@ -633,10 +783,30 @@ void handleSave() {
   if (nsToken.length() > 0) {
     preferences.putString("ns_token", nsToken);
     savedNsToken = nsToken;
+    useApiSecretHeader = false;
   }
   preferences.end();
 
   String resp = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'><style>body{background:#121212;color:#00e5ff;font-family:sans-serif;text-align:center;padding:50px;}</style></head><body><h2>Credenziali Salvate!</h2><p>SweetSync si sta riavviando...</p></body></html>";
+  server.send(200, "text/html", resp);
+  delay(2000);
+  ESP.restart();
+}
+
+void handleSaveToken() {
+  String nsToken = sanitizeNsToken(server.arg("ns_token"));
+  if (nsToken.length() < 1 || nsToken.length() > 128) {
+    server.send(400, "text/plain", "Token non valido (1-128 caratteri).");
+    return;
+  }
+
+  preferences.begin("sweetsync", false);
+  preferences.putString("ns_token", nsToken);
+  savedNsToken = nsToken;
+  useApiSecretHeader = false;
+  preferences.end();
+
+  String resp = "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'><style>body{background:#121212;color:#3cdc96;font-family:sans-serif;text-align:center;padding:50px;}</style></head><body><h2>Token Salvato!</h2><p>SweetSync si sta riavviando...</p></body></html>";
   server.send(200, "text/html", resp);
   delay(2000);
   ESP.restart();
@@ -666,6 +836,7 @@ void drawSetupScreen() {
 }
 
 void startAPMode() {
+  setCpuFast();
   inAPMode = true;
   apModeStartMs = millis();
   apTempPass = generateRandomPass(8, false); // Password WPA2 casuale a 8 caratteri
@@ -677,6 +848,7 @@ void startAPMode() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/save_token", HTTP_POST, handleSaveToken);
   server.onNotFound([]() {
     server.sendHeader("Location", "http://192.168.4.1/", true);
     server.send(302, "text/plain", "");
@@ -690,11 +862,12 @@ bool connectOrSetupWiFi() {
   preferences.begin("sweetsync", false);
   savedWifiSSID = preferences.getString("ssid", "");
   savedWifiPass = preferences.getString("pass", "");
-  savedNsToken  = preferences.getString("ns_token", "");
+  savedNsToken  = sanitizeNsToken(preferences.getString("ns_token", ""));
   preferences.end();
 
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(WIFI_PS_MIN_MODEM); // Risparmio energetico Wi-Fi automatico tra i pacchetti
+  WiFi.setSleep(WIFI_PS_MAX_MODEM); // Massimo risparmio energetico Wi-Fi tra i pacchetti
+  WiFi.setTxPower(WIFI_POWER_15dBm); // Riduce consumi e picchi TX anti-brownout
   if (savedWifiSSID.length() > 0) {
     displayMessage("Connessione WiFi...", savedWifiSSID.c_str(), TFT_YELLOW);
     WiFi.begin(savedWifiSSID.c_str(), savedWifiPass.c_str());
@@ -866,6 +1039,9 @@ bool isTrustedOtaUrl(const String& url) {
 }
 
 void checkForUpdates() {
+  CpuBoostGuard cpuBoost;
+  nsSecureClient.stop();
+
   if (WiFi.status() != WL_CONNECTED) {
     tft.fillScreen(TFT_RED);
     tft.setTextColor(TFT_WHITE);
@@ -988,6 +1164,7 @@ void checkForUpdates() {
 }
 
 void drawSettingsMenu() {
+  CpuBoostGuard cpuBoost;
   uint16_t bgCol = tft.color565(15, 15, 15);
   uint16_t cardCol = tft.color565(32, 32, 32);
   uint16_t textCol = tft.color565(200, 200, 200);
@@ -998,6 +1175,11 @@ void drawSettingsMenu() {
   // Header
   tft.setTextColor(accentCol);
   tft.drawString("IMPOSTAZIONI", 10, 10, 2);
+
+  // Tasto rapido Setup Wi-Fi / Token Nightscout
+  tft.fillRoundRect(114, 6, 58, 22, 4, tft.color565(50, 90, 140));
+  tft.setTextColor(TFT_WHITE);
+  tft.drawCentreString("SETUP", 143, 9, 2);
   
   // Versione Firmware, Voltaggio Batteria e Temperatura Chip
   char verStr[48];
@@ -1067,6 +1249,11 @@ void handleSettingsTouch(int x, int y) {
   }
 
   bool redraw = false;
+  if (inRect(x, y, 114, 4, 62, 26)) { // Apri Captive Portal Wi-Fi / Token
+    inSettingsMenu = false;
+    startAPMode();
+    return;
+  }
   if (inRect(x, y, 220, 35, 40, 25)) { GLUCOSE_RED_HIGH -= 5; redraw = true; } // Hyper -
   if (inRect(x, y, 270, 35, 40, 25)) { GLUCOSE_RED_HIGH += 5; redraw = true; } // Hyper +
   if (inRect(x, y, 220, 70, 40, 25)) { GLUCOSE_RED_LOW -= 5; redraw = true; } // Hypo -
@@ -1125,6 +1312,7 @@ void drawTimeFrameButtons() {
 
 void redrawUI() {
   if (historyCount == 0) return;
+  CpuBoostGuard cpuBoost;
 
   static bool firstDraw = true;
   uint16_t bgCol = tft.color565(15, 15, 15);
@@ -1321,8 +1509,16 @@ void handleTouchButtons(int x, int y) {
       if (connectOrSetupWiFi()) {
         if (time(nullptr) < 1700000000L) syncNTP();
         redrawUI();
+        setCpuSlow();
       }
     }
+    return;
+  }
+
+  // Se bloccato su errore 401 senza dati, un tap apre subito il Captive Portal per inserire il Token
+  if (authError401 && historyCount == 0) {
+    authError401 = false;
+    startAPMode();
     return;
   }
 
@@ -1331,6 +1527,7 @@ void handleTouchButtons(int x, int y) {
     snoozeEndTime = millis() + 10 * 60000UL;
     tft.invertDisplay(true); 
     digitalWrite(ALARM_PIN, LOW); 
+    stopAlarmAudio();
     alarmState = false;
     return;
   }
@@ -1375,6 +1572,18 @@ void handleTouchButtons(int x, int y) {
 // ─── FETCH GLICEMIA E TOUCH ───────────────────────────────────────────────────
 void handleTouch() {
   static bool wasTouched = false;
+  static unsigned long lastHeldPollMs = 0;
+
+  if (!screenIsOn) {
+    if (!touchIrqFlag && digitalRead(INT_N_PIN) == HIGH) return;
+    touchIrqFlag = false;
+  } else {
+    if (!wasTouched && !touchIrqFlag && digitalRead(INT_N_PIN) == HIGH) return;
+    if (wasTouched && !touchIrqFlag && (millis() - lastHeldPollMs < 40UL)) return;
+    lastHeldPollMs = millis();
+    touchIrqFlag = false;
+  }
+
   uint8_t touches = ft6336u.read_touch_number();
 
   if (touches == 0) {
@@ -1429,16 +1638,9 @@ void handleTouch() {
   }
 
   if (!screenIsOn) {
-    screenIsOn = true;
     int targetB = nightModeActive ? NIGHT_BRIGHTNESS : getNormalBrightness();
-    currentBrightness = targetB;
-    ledcWrite(BACKLIGHT_CHAN, targetB);
+    turnScreenOn(targetB, true);
     lastTouchTime = millis();
-    // Ridisegna SUBITO la UI coi dati già scaricati in background mentre lo schermo era spento!
-    if (historyCount > 0) {
-      needFullRedraw = true;
-      redrawUI();
-    }
     return;
   }
 
@@ -1456,15 +1658,15 @@ void handleTouch() {
 float readBatteryVoltageFiltered() {
   // Lettura a vuoto per stabilizzare il condensatore sample-and-hold sul partitore 200K/200K (GPIO 9)
   (void)analogReadMilliVolts(BAT_ADC_PIN);
-  delayMicroseconds(200);
+  delay(1);
 
-  const int N = 32;
+  const int N = 16;
   uint32_t samples[N];
   for (int i = 0; i < N; i++) {
     samples[i] = analogReadMilliVolts(BAT_ADC_PIN);
-    delayMicroseconds(200);
+    delay(1);
   }
-  // Ordina e fa la media dei 16 campioni centrali (scarta picchi di rumore ADC/Wi-Fi)
+  // Ordina e fa la media degli 8 campioni centrali (scarta picchi di rumore ADC/Wi-Fi)
   for (int i = 1; i < N; i++) {
     uint32_t key = samples[i];
     int j = i - 1;
@@ -1475,12 +1677,12 @@ float readBatteryVoltageFiltered() {
     samples[j + 1] = key;
   }
   uint32_t sumMv = 0;
-  for (int i = 8; i < N - 8; i++) {
+  for (int i = 4; i < N - 4; i++) {
     sumMv += samples[i];
   }
-  float avgMv = (float)sumMv / (float)(N - 16);
-  // Partitore resistivo R14=200K / R15=200K sulla scheda Freenove 2.8" -> fattore 2.0
-  return (avgMv * 2.0f) / 1000.0f;
+  float avgMv = (float)sumMv / (float)(N - 8);
+  // Partitore resistivo R14=200K / R15=200K sulla scheda Freenove 2.8" -> tarabile con BAT_DIVIDER_CAL
+  return (avgMv * BAT_DIVIDER_CAL) / 1000.0f;
 }
 
 float voltageToLiPoPercent(float v) {
@@ -1532,6 +1734,9 @@ void checkBattery(bool forceImmediate) {
   static unsigned long lastPctDropMs    = 0;
   static int   highConfirm  = 0;
   static int   dropConfirm  = 0;
+  static float plateauRefV  = 0.0f;
+  static unsigned long plateauStartMs = 0;
+  static float plateauDecay = 1.0f;
 
   float vRaw = readBatteryVoltageFiltered();
 
@@ -1547,6 +1752,9 @@ void checkBattery(bool forceImmediate) {
     lastPctDropMs    = now;
     highConfirm      = 0;
     dropConfirm      = 0;
+    plateauRefV      = 0.0f;
+    plateauStartMs   = 0;
+    plateauDecay     = 1.0f;
   } else {
     // Filtro EMA forte: elimina completamente le oscillazioni da carico Wi-Fi/display
     vSmooth = vSmooth * 0.88f + vRaw * 0.12f;
@@ -1590,7 +1798,8 @@ void checkBattery(bool forceImmediate) {
       }
     } else {
       if (vRaw > vChargePeak) vChargePeak = vRaw;
-      if (vRaw <= vChargePeak - 0.070f) {
+      // Tollera il normale rilassamento a fine carica CV del TP4054 senza sganciare prematuramente
+      if ((vRaw <= vChargePeak - 0.120f) || (vChargePeak >= 4.14f && vRaw < 4.05f)) {
         dropConfirm++;
         if (dropConfirm >= 2) { // Scollegamento confermato per ~6 secondi
           wallCharging = false;
@@ -1618,6 +1827,14 @@ void checkBattery(bool forceImmediate) {
     chargeStartMs = now;
     offsetCalibrated = false;
     lastPctRiseMs = now;
+    plateauRefV = 0.0f;
+    plateauStartMs = 0;
+    plateauDecay = 1.0f;
+  }
+  if (!isUsbConnected) {
+    plateauRefV = 0.0f;
+    plateauStartMs = 0;
+    plateauDecay = 1.0f;
   }
   // Dopo ~15 secondi in carica, misura l'effettivo salto di tensione (vRaw - vBase)
   if (isUsbConnected && !offsetCalibrated && batteryInitialized && (now - chargeStartMs >= 15000UL)) {
@@ -1630,18 +1847,33 @@ void checkBattery(bool forceImmediate) {
     offsetCalibrated = true;
   }
 
-  // Compensazione sovratensione di carica TP4054 (auto-calibrata, sfuma dolcemente verso 4.22V = 100%)
+  // Rilevamento plateau a fine carica CV: se vSmooth >= 4.12V varia < 10mV per 15 minuti, azzera gradualmente l'offset
+  if (isUsbConnected && batteryInitialized && vSmooth >= 4.12f) {
+    if (plateauStartMs == 0 || fabsf(vSmooth - plateauRefV) >= 0.010f) {
+      plateauRefV = vSmooth;
+      plateauStartMs = now;
+    } else if (now - plateauStartMs >= 15UL * 60000UL) {
+      plateauDecay = max(0.0f, plateauDecay - 0.02f);
+    }
+  } else if (isUsbConnected) {
+    plateauRefV = 0.0f;
+    plateauStartMs = 0;
+    plateauDecay = 1.0f;
+  }
+
+  // Compensazione sovratensione di carica TP4054 (auto-calibrata, decade fino a 0.00V verso 4.18V)
   float vEffective = vSmooth;
   if (isUsbConnected) {
-    if (vSmooth >= 4.22f) {
+    if (vSmooth >= 4.18f) {
       vEffective = 4.12f; // 100% reale a fine carica CV
     } else {
       float offset = chargeOffset;
       if (vSmooth > 4.10f) {
-        // In fase CV (4.10V -> 4.22V) la corrente di carica cala e quindi cala anche lo scarto
-        float t = (vSmooth - 4.10f) / (4.22f - 4.10f);
-        offset = chargeOffset * (1.0f - t) + 0.10f * t;
+        // In fase CV (4.10V -> 4.18V) la corrente di carica cala e l'offset decade fino a 0.00V
+        float t = (vSmooth - 4.10f) / (4.18f - 4.10f);
+        offset = chargeOffset * (1.0f - t);
       }
+      offset *= plateauDecay;
       vEffective = vSmooth - offset;
     }
   }
@@ -1651,10 +1883,11 @@ void checkBattery(bool forceImmediate) {
     batteryPercent = targetPct;
     batteryInitialized = true;
   } else if (isUsbConnected) {
-    // Tarato su batteria 1100mAh con TP4054 a ~290mA:
-    // Fase CC: 11mAh / 290mA = ~136s per +1% (usiamo 130s); Fase CV (>4.18V): ~180s per +1%
-    unsigned long riseIntervalMs = (vSmooth >= 4.18f) ? 180000UL : 130000UL;
-    if (targetPct >= batteryPercent + 1.5f && (now - lastPctRiseMs >= riseIntervalMs)) {
+    // Tarato su batteria 1100mAh con TP4054 a ~290mA; consente il passaggio finale fino al 100%
+    unsigned long riseIntervalMs = (vSmooth >= 4.15f) ? 120000UL : 130000UL;
+    bool canStepUp = (targetPct >= batteryPercent + 1.5f) ||
+                     (targetPct >= 99.5f && batteryPercent < 100.0f);
+    if (canStepUp && (now - lastPctRiseMs >= riseIntervalMs)) {
       batteryPercent = min(100.0f, batteryPercent + 1.0f);
       lastPctRiseMs = now;
     }
@@ -1685,6 +1918,36 @@ void checkBattery(bool forceImmediate) {
   }
 }
 
+void printPowerDiag() {
+#if POWER_DIAG_LOG
+  static unsigned long lastDiagMs = 0;
+  unsigned long now = millis();
+  if (now - lastDiagMs < 5000UL) return;
+  lastDiagMs = now;
+
+  uint16_t adcRaw = analogRead(BAT_ADC_PIN);
+  uint32_t adcMv  = analogReadMilliVolts(BAT_ADC_PIN);
+  float vCalc     = (adcMv * BAT_DIVIDER_CAL) / 1000.0f;
+
+  bool usbHost = false;
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  usbHost = Serial.isPlugged();
+#endif
+
+  long nextPollSec = (long)(nextPollTimeMs - now) / 1000L;
+  Serial.printf(
+    "[DIAG] rawADC=%u | pinMv=%umV | vCalc=%.3fV | vSmooth=%.3fV | pct=%.1f%% | "
+    "chg=%d(usbHost=%d) | mode=%d | scr=%d(BL=%d) | wifi=%d(rssi=%d,mslp=%d) | "
+    "cpu=%uMHz | ap=%d | stale=%d | heap=%u | nextPoll=%lds(r=%d)\n",
+    adcRaw, adcMv, vCalc, batteryVoltage, batteryPercent,
+    isUsbConnected, usbHost, POWER_MODE, screenIsOn, currentBrightness,
+    (int)WiFi.status(), (WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0),
+    modemSleepActive, getCpuFrequencyMhz(), inAPMode, isStale,
+    ESP.getFreeHeap(), nextPollSec, pollRetryCount
+  );
+#endif
+}
+
 // ─── NIGHT MODE ───────────────────────────────────────────────────────────────
 void updateNightMode() {
   if (millis() - lastNightCheck < 60000UL) return; // ogni minuto
@@ -1708,6 +1971,44 @@ void updateNightMode() {
   }
 }
 
+void turnScreenOff() {
+  for (int b = currentBrightness; b >= 0; b -= 5) {
+    ledcWrite(BACKLIGHT_CHAN, b);
+    delay(10);
+  }
+  ledcWrite(BACKLIGHT_CHAN, 0);
+  currentBrightness = 0;
+
+  tft.writecommand(ILI9341_DISPOFF);
+  tft.writecommand(ILI9341_SLPIN);
+
+  screenIsOn = false;
+  lastScreenOffMs = millis();
+
+  bool isCritical = (lastGlucose > 0) && (lastGlucose < GLUCOSE_RED_LOW || lastGlucose > GLUCOSE_RED_HIGH) && !isStale;
+  bool isSnoozed  = (millis() < snoozeEndTime);
+  if (!isCritical || isSnoozed) {
+    ledSetColor(0, 0, 0);
+    lastStaticLedGlucose = -99;
+  }
+}
+
+void turnScreenOn(int targetBrightness, bool doRedraw) {
+  if (!screenIsOn) {
+    tft.writecommand(ILI9341_SLPOUT);
+    delay(120);
+    tft.writecommand(ILI9341_DISPON);
+    screenIsOn = true;
+    lastStaticLedGlucose = -1;
+    if (doRedraw && historyCount > 0 && !inSettingsMenu && !inAPMode && !lanOtaActive) {
+      needFullRedraw = true;
+      redrawUI();
+    }
+  }
+  currentBrightness = targetBrightness;
+  ledcWrite(BACKLIGHT_CHAN, targetBrightness);
+}
+
 void handleBacklight() {
   unsigned long now = millis();
   bool isCritical = (lastGlucose > 0) && (lastGlucose < GLUCOSE_RED_LOW || lastGlucose > GLUCOSE_RED_HIGH) && !isStale;
@@ -1716,22 +2017,15 @@ void handleBacklight() {
   
   if (isCritical && !isSnoozed) {
     if (!screenIsOn) {
-      screenIsOn = true;
-      currentBrightness = 255; // Sempre a piena luminosità in emergenza
-      ledcWrite(BACKLIGHT_CHAN, 255);
-      lastTouchTime = now; // Reset timer così il fade non parte subito
-      // Ridisegna SUBITO il valore pericoloso (non lasciare il vecchio numero sullo schermo!)
-      if (historyCount > 0) {
-        needFullRedraw = true;
-        redrawUI();
-      }
+      turnScreenOn(255, true); // Sempre a piena luminosità in emergenza
+      lastTouchTime = now;     // Reset timer così il fade non parte subito
     }
     alarmWakeOverride = true; // Blocca lo spegnimento finché l'utente non fa Snooze
   } else {
     alarmWakeOverride = false; // Allarme rientrato o in snooze, riabilita il timer normale
     // Il timeout scatta per QUALSIASI stato non critico: verde, giallo, stale, o snoozed
     if (screenIsOn) {
-      // Adatta la luminosità diurna automaticamente tra batteria (~70%) e USB (100%)
+      // Adatta la luminosità diurna automaticamente tra batteria e USB
       if (!nightModeActive) {
         int desiredB = getNormalBrightness();
         if (currentBrightness != desiredB) {
@@ -1751,28 +2045,14 @@ void handleBacklight() {
         // Mode 1: spegni schermo dopo 3 minuti ma tieni il WiFi connesso
         unsigned long timeoutMs = 180000UL;
         if (!alarmWakeOverride && (now - lastTouchTime > timeoutMs)) {
-          for (int b = currentBrightness; b >= 0; b -= 5) {
-            ledcWrite(BACKLIGHT_CHAN, b);
-            delay(10);
-          }
-          ledcWrite(BACKLIGHT_CHAN, 0);
-          currentBrightness = 0;
-          screenIsOn = false;
-          lastScreenOffMs = millis();
+          turnScreenOff();
         }
       } else if (POWER_MODE == 2) {
         // Mode 2: MODEM SLEEP
         // Step 1 — spegni schermo dopo 1 minuto di inattività
         if (!alarmWakeOverride && (now - lastTouchTime > 60000UL)) {
           if (screenIsOn) {
-            for (int b = currentBrightness; b >= 0; b -= 5) {
-              ledcWrite(BACKLIGHT_CHAN, b);
-              delay(10);
-            }
-            ledcWrite(BACKLIGHT_CHAN, 0);
-            currentBrightness = 0;
-            screenIsOn = false;
-            lastScreenOffMs = millis();
+            turnScreenOff();
           }
           // Step 2 — disconnetti il WiFi (senza cancellare le credenziali STA) per risparmiare energia
           if (!modemSleepActive && !screenIsOn) {
@@ -1789,11 +2069,28 @@ void handleBacklight() {
 }
 
 // ─── FETCH GLICEMIA (SOLO RAM, TLS VERIFICATO, TOKEN NVS) ──────────────────────
-void fetchGlucoseData() {
+void fetchGlucoseData(bool isScheduledPoll) {
   if (inSettingsMenu || lanOtaActive) {
     esp_task_wdt_reset(); // Evita riavvii nel menu settings / OTA
     return;
   }
+
+  CpuBoostGuard cpuBoost;
+  struct TlsCleanupGuard {
+    WiFiClientSecure& cli;
+    ~TlsCleanupGuard() { cli.stop(); }
+  } tlsCleanup{nsSecureClient};
+
+  auto scheduleRetryOrFallback = [&]() {
+    if (!isScheduledPoll) return;
+    if (pollRetryCount < POLL_MAX_RETRIES) {
+      pollRetryCount++;
+      nextPollTimeMs = millis() + POLL_RETRY_INTERVAL_MS;
+    } else {
+      pollRetryCount = 0;
+      nextPollTimeMs = millis() + POLL_FALLBACK_INTERVAL_MS;
+    }
+  };
 
   // Previene lo schermo bloccato sul colore chiaro (invertito) durante l'attesa del fetch
   tft.invertDisplay(true);
@@ -1820,6 +2117,7 @@ void fetchGlucoseData() {
   if (WiFi.status() != WL_CONNECTED) {
     DBG_PRINTLN("[DEBUG] WiFi non connesso.");
     WiFi.reconnect(); // tenta riconnessione non bloccante
+    scheduleRetryOrFallback();
     handleOfflineRamFallback("Nessuna Connessione", "In attesa della rete...");
     return;
   }
@@ -1830,39 +2128,71 @@ void fetchGlucoseData() {
     esp_task_wdt_reset();
   }
 
-  ledSetColor(0, 0, 255); // BLU durante il caricamento
+  if (screenIsOn) ledSetColor(0, 0, 255); // BLU durante il caricamento solo a schermo acceso
   if (screenIsOn && historyCount == 0) displayMessage("Sincronizzazione", "Download storico...", TFT_CYAN);
 
-  WiFiClientSecure client;
-  client.setCACert(ROOT_CA_BUNDLE);
-  HTTPClient http;
-
-  String url = String(SERVER_URL_BASE) + "?count=" + String(currentTimeFrame);
-  if (historyEndTimestampMs > 0) {
-    url += "&find[date][$lt]=" + String(historyEndTimestampMs);
-  }
-  url = appendNsToken(url);
-
-  DBG_PRINTLN("[DEBUG] HTTP GET Storico (TLS verificato)");
-  http.begin(client, url);
-  http.setTimeout(15000);
-  esp_task_wdt_reset();
-
-  int httpCode = http.GET();
-  esp_task_wdt_reset();
-  DBG_PRINTF("[DEBUG] HTTP Code Storico: %d\n", httpCode);
-
-  if (httpCode != 200) {
-    Serial.printf("[HTTP] Errore storico: %d\n", httpCode);
-    http.end();
-    handleOfflineRamFallback("Errore di Rete", String("HTTP " + String(httpCode)).c_str());
-    return;
-  }
+  auto performNsGet = [&](const String& baseUrl, int timeoutMs, bool sendAsApiSecret, String& outPayload) -> int {
+    HTTPClient h;
+    h.setReuse(true);
+    String reqUrl = (savedNsToken.length() > 0 && !sendAsApiSecret)
+                        ? appendNsToken(baseUrl)
+                        : baseUrl;
+    h.begin(nsSecureClient, reqUrl);
+    h.setTimeout(timeoutMs);
+    if (savedNsToken.length() > 0 && sendAsApiSecret) {
+      h.addHeader("api-secret", sha1HexLower(savedNsToken));
+    }
+    esp_task_wdt_reset();
+    int code = h.GET();
+    esp_task_wdt_reset();
+    if (code == 200) {
+      outPayload = h.getString();
+    } else {
+      nsSecureClient.stop();
+    }
+    h.end();
+    return code;
+  };
 
   { // --- BLOCCO SCOPE MEMORIA STORICO ---
-    String payload = http.getString();
+    String baseUrl = String(SERVER_URL_BASE) + "?count=" + String(currentTimeFrame);
+    if (historyEndTimestampMs > 0) {
+      baseUrl += "&find[date][$lt]=" + String(historyEndTimestampMs);
+    }
+
+    String payload;
+    DBG_PRINTLN("[DEBUG] HTTP GET Storico (TLS verificato)");
+    int httpCode = performNsGet(baseUrl, 15000, useApiSecretHeader, payload);
+    if (httpCode == 401 && savedNsToken.length() > 0) {
+      // Fallback automatico tra Read-Only Token (?token=...) e API_SECRET (header api-secret SHA-1)
+      bool altMode = !useApiSecretHeader;
+      DBG_PRINTLN("[DEBUG] 401 ricevuto, ritento con modalita auth alternativa...");
+      httpCode = performNsGet(baseUrl, 15000, altMode, payload);
+      if (httpCode == 200) {
+        useApiSecretHeader = altMode;
+      }
+    }
+    DBG_PRINTF("[DEBUG] HTTP Code Storico: %d\n", httpCode);
+
+    if (httpCode != 200) {
+      Serial.printf("[HTTP] Errore storico: %d (token %s)\n",
+                    httpCode, savedNsToken.length() > 0 ? "impostato" : "vuoto");
+      scheduleRetryOrFallback();
+      if (httpCode == 401) {
+        authError401 = true;
+        if (savedNsToken.length() == 0) {
+          handleOfflineRamFallback("Token Non Impostato", "Tocca per Setup (401)");
+        } else {
+          handleOfflineRamFallback("Token Rifiutato (401)", "Tocca per cambiare Token");
+        }
+      } else {
+        handleOfflineRamFallback("Errore di Rete", String("HTTP " + String(httpCode)).c_str());
+      }
+      return;
+    }
+    authError401 = false;
+
     DBG_PRINTF("[DEBUG] Payload scaricato: %u bytes\n", payload.length());
-    http.end();
 
     // Ottimizzazione Memoria: Filtra l'albero JSON al volo
     JsonDocument filter;
@@ -1875,6 +2205,7 @@ void fetchGlucoseData() {
 
     if (err) {
       Serial.printf("[JSON] Errore storico: %s\n", err.c_str());
+      scheduleRetryOrFallback();
       handleOfflineRamFallback("Errore JSON", "Formato non valido");
       return;
     }
@@ -1893,8 +2224,9 @@ void fetchGlucoseData() {
         } else {
           historyEndTimestampMs = 0;
         }
-        fetchGlucoseData();
+        fetchGlucoseData(false);
       } else {
+        scheduleRetryOrFallback();
         if (screenIsOn) redrawUI();
       }
       return;
@@ -1919,31 +2251,34 @@ void fetchGlucoseData() {
       int ageMins = (currentMs - lastReadingTimestampMs) / 60000LL;
       isStale = (ageMins > 10);
       isOfflineMode = false;
+
+      if (lastReadingTimestampMs != lastSyncedDateMs) {
+        lastSyncedDateMs = lastReadingTimestampMs;
+        pollRetryCount = 0;
+        nextPollTimeMs = millis() + POLL_SYNC_INTERVAL_MS;
+      } else if (isScheduledPoll) {
+        scheduleRetryOrFallback();
+      }
     }
   } // --- FINE BLOCCO SCOPE
 
   DBG_PRINTF("[DEBUG] Scope Storico Chiuso. Free Heap: %u\n", ESP.getFreeHeap());
 
-  // Acquisizione Dati Predittivi
+  // Acquisizione Dati Predittivi SOLO quando lo schermo è acceso
   predictCount = 0;
-  if (historyEndTimestampMs == 0) {
+  if (historyEndTimestampMs == 0 && screenIsOn) {
     String urlPred = String(SERVER_URL_BASE);
     urlPred.replace("v1/entries.json", "v2/properties");
     int qIdx = urlPred.indexOf('?');
     if (qIdx > 0) urlPred = urlPred.substring(0, qIdx);
-    urlPred = appendNsToken(urlPred);
 
+    String payloadPred;
     DBG_PRINTLN("[DEBUG] HTTP GET Predittivo (TLS verificato)");
-    http.begin(client, urlPred);
-    http.setTimeout(10000);
-    esp_task_wdt_reset();
-    int httpCodePred = http.GET();
-    esp_task_wdt_reset();
+    int httpCodePred = performNsGet(urlPred, 10000, useApiSecretHeader, payloadPred);
     DBG_PRINTF("[DEBUG] HTTP Code Predittivo: %d\n", httpCodePred);
 
     if (httpCodePred == 200) {
       { // --- BLOCCO SCOPE MEMORIA PREDIZIONI ---
-        String payloadPred = http.getString();
         DBG_PRINTF("[DEBUG] Payload predittivo: %u bytes\n", payloadPred.length());
 
         JsonDocument filterPred;
@@ -1967,7 +2302,6 @@ void fetchGlucoseData() {
         }
       } // --- FINE BLOCCO ---
     }
-    http.end();
   }
 
   DBG_PRINTLN("[DEBUG] === FINE FETCH. Chiamo redrawUI() ===");
@@ -2072,6 +2406,7 @@ void stopLanOta(bool returnToSettings) {
     lanOtaPin = "";
     DBG_PRINTLN("[OTA] Finestra LAN OTA chiusa.");
   }
+  setCpuSlow();
   if (returnToSettings && inSettingsMenu) {
     lastTouchTime = millis();
     drawSettingsMenu();
@@ -2088,6 +2423,7 @@ void startLanOtaWindow() {
     return;
   }
 
+  setCpuFast();
   lanOtaPin = generateRandomPass(6, true); // OTP numerico casuale a 6 cifre (mai stampato su Serial!)
   ArduinoOTA.setHostname("SweetSync-Monitor");
   ArduinoOTA.setPassword(lanOtaPin.c_str());
@@ -2095,8 +2431,7 @@ void startLanOtaWindow() {
   ArduinoOTA.onStart([]() {
     String type = (ArduinoOTA.getCommand() == U_FLASH) ? "Sketch" : "Filesystem";
 
-    screenIsOn = true;
-    ledcWrite(BACKLIGHT_CHAN, 255);
+    turnScreenOn(255, false);
 
     tft.fillScreen(tft.color565(15, 15, 20));
     tft.setTextColor(TFT_WHITE);
@@ -2152,10 +2487,14 @@ void startLanOtaWindow() {
 
 // ─── SETUP E LOOP ─────────────────────────────────────────────────────────────
 void setup() {
-  setCpuFrequencyMhz(160); // 160MHz invece di 240MHz: risparmia batteria mantenendo fluida UI + HTTPS
+  setCpuFrequencyMhz(160); // 160MHz all'avvio per inizializzazione, Wi-Fi e TLS rapidi
   Serial.begin(115200);
   analogReadResolution(12);
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
+
+  // Configura il client TLS persistente una sola volta
+  nsSecureClient.setCACert(ROOT_CA_BUNDLE);
+  nsSecureClient.setTimeout(15);
 
   // Logger e Watchdog vanno prima del resto, così logghiamo eventuali instabilità precoci
   checkPreviousCrash();
@@ -2172,9 +2511,12 @@ void setup() {
   currentBrightness = BAT_BRIGHTNESS;
   ledcWrite(BACKLIGHT_CHAN, currentBrightness);
 
-  // Setup Touch e Audio (Wire condiviso)
+  // Setup Touch con interrupt + Monitor Mode e Audio (Wire condiviso)
   Wire.begin(I2C_SDA, I2C_SCL);
   ft6336u.begin();
+  pinMode(INT_N_PIN, INPUT_PULLUP);
+  ft6336u.write_ctrl_mode(switch_to_monitor_mode);
+  attachInterrupt(digitalPinToInterrupt(INT_N_PIN), onTouchISR, FALLING);
   setupAudio();
   
   // Setup LED WS2812 con Adafruit NeoPixel (luminosità 45: ben visibile, risparmia ~20-30mA)
@@ -2201,6 +2543,7 @@ void setup() {
     // Ricalibra la lettura iniziale batteria sotto carico reale Wi-Fi attivo
     batteryInitialized = false;
     checkBattery(true);
+    setCpuSlow();
   }
 }
 
@@ -2258,6 +2601,7 @@ void loop() {
       if (connectOrSetupWiFi()) {
         if (time(nullptr) < 1700000000L) syncNTP();
         redrawUI();
+        setCpuSlow();
       }
     }
     delay(10);
@@ -2267,6 +2611,7 @@ void loop() {
   unsigned long now = millis();
 
   checkBattery();
+  printPowerDiag();
   updateNightMode();
   checkUiTimeout();
   applyPixelShift();
@@ -2279,38 +2624,48 @@ void loop() {
     DBG_PRINTLN("[POWER] Modem Sleep interrotto: riattivo WiFi.");
     modemSleepActive = false;
     WiFi.mode(WIFI_STA);
-    WiFi.setSleep(WIFI_PS_MIN_MODEM);
+    WiFi.setSleep(WIFI_PS_MAX_MODEM);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
     if (savedWifiSSID.length() > 0) WiFi.begin(savedWifiSSID.c_str(), savedWifiPass.c_str());
     else WiFi.reconnect();
   }
 
-  // 2) In POWER_MODE 2 con schermo spento: ogni 5 minuti riaccende WiFi, scarica i dati, poi ridorme.
+  // 2) In POWER_MODE 2 con schermo spento: si sveglia su nextPollTimeMs (sync 5 min / retry 25s).
   if (POWER_MODE == 2 && modemSleepActive && !alarmWakeOverride) {
-    const unsigned long MODEM_SLEEP_INTERVAL = 5UL * 60000UL; // 5 minuti
-    if (now - modemSleepStartMs >= MODEM_SLEEP_INTERVAL) {
+    if ((long)(now - nextPollTimeMs) >= 0) {
       DBG_PRINTLN("[POWER] Modem Sleep: risveglio per fetch dati...");
-      WiFi.mode(WIFI_STA);
-      WiFi.setSleep(WIFI_PS_MIN_MODEM);
-      if (savedWifiSSID.length() > 0) WiFi.begin(savedWifiSSID.c_str(), savedWifiPass.c_str());
-      else WiFi.reconnect();
-      // Attendi connessione max 10s (alimenta watchdog mentre aspetta)
-      unsigned long wifiWaitStart = millis();
-      while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < 10000UL) {
-        esp_task_wdt_reset();
-        delay(200);
+      if (WiFi.status() != WL_CONNECTED) {
+        WiFi.mode(WIFI_STA);
+        WiFi.setSleep(WIFI_PS_MAX_MODEM);
+        WiFi.setTxPower(WIFI_POWER_15dBm);
+        if (savedWifiSSID.length() > 0) WiFi.begin(savedWifiSSID.c_str(), savedWifiPass.c_str());
+        else WiFi.reconnect();
+        // Attendi connessione max 10s (alimenta watchdog mentre aspetta)
+        unsigned long wifiWaitStart = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - wifiWaitStart < 10000UL) {
+          esp_task_wdt_reset();
+          delay(200);
+        }
       }
       if (WiFi.status() == WL_CONNECTED) {
         DBG_PRINTLN("[POWER] WiFi riconnesso! Scarico dati...");
-        fetchGlucoseData();
+        fetchGlucoseData(true);
         lastPollTime = millis();
       } else {
-        DBG_PRINTLN("[POWER] Timeout WiFi, torno in sleep.");
+        DBG_PRINTLN("[POWER] Timeout WiFi, schedulo retry/fallback.");
+        if (pollRetryCount < POLL_MAX_RETRIES) {
+          pollRetryCount++;
+          nextPollTimeMs = millis() + POLL_RETRY_INTERVAL_MS;
+        } else {
+          pollRetryCount = 0;
+          nextPollTimeMs = millis() + POLL_FALLBACK_INTERVAL_MS;
+        }
       }
       // Se il nuovo dato è critico, NON spegnere il WiFi: lascia svegliare l'allarme!
       bool newlyCritical = (lastGlucose > 0) && (lastGlucose < GLUCOSE_RED_LOW || lastGlucose > GLUCOSE_RED_HIGH) && !isStale && (millis() >= snoozeEndTime);
       if (newlyCritical) {
         modemSleepActive = false;
-      } else {
+      } else if (pollRetryCount == 0) {
         WiFi.disconnect(false);
         WiFi.mode(WIFI_OFF);
         modemSleepStartMs = millis();
@@ -2321,9 +2676,9 @@ void loop() {
   }
   // ─────────────────────────────────────────────────────────────────────────────
 
-  if (firstRun || (now - lastPollTime >= POLL_INTERVAL_MS)) {
-    fetchGlucoseData();
-    lastPollTime = now;
+  if (firstRun || (long)(now - nextPollTimeMs) >= 0) {
+    fetchGlucoseData(true);
+    lastPollTime = millis();
     firstRun     = false;
   }
 
@@ -2352,11 +2707,7 @@ void loop() {
     // ─── AUTO-WAKEUP SU ALLARME CRITICO ──────────────────────────────────────
     if (!screenIsOn) {
       DBG_PRINTLN("[ALARM] Schermo spento ma allarme critico! Risveglio forzato.");
-      screenIsOn = true;
-      ledcWrite(BACKLIGHT_CHAN, 255); // Full brightness in emergenza
-      currentBrightness = 255;
-      needFullRedraw = true;
-      redrawUI(); // Disegna subito il valore corrente
+      turnScreenOn(255, true); // Full brightness in emergenza
     }
     // Mantieni lo schermo al 100% finché l'allarme è attivo (sovrascrive night mode)
     if (currentBrightness < 255) {
@@ -2374,27 +2725,38 @@ void loop() {
     // Se l'allarme è abilitato e siamo nel semiperiodo ON (alarmState = true), suona!
     if (AUDIO_ENABLED && alarmState) {
       playBeepChunk(now - lastAlarmToggle);
-    } else {
-      digitalWrite(AP_ENABLE, HIGH); // Spegni amplificatore nei silenzi
+    } else if (!AUDIO_ENABLED && audioHwActive) {
+      stopAlarmAudio();
+    } else if (audioHwActive) {
+      digitalWrite(AP_ENABLE, HIGH); // Silenzio tra i beep: spegni subito l'ampli
     }
     wasCritical = true;
   } else {
     // Spegni l'allarme e resetta lo schermo una sola volta per evitare il flood di comandi
-    if (wasCritical || alarmState) { 
+    if (wasCritical || alarmState || audioHwActive) { 
       alarmState = false;
       alarmWakeOverride = false; // Sblocca il timer di standby normale
-      digitalWrite(AP_ENABLE, HIGH); // Spegni amplificatore audio
-      tft.invertDisplay(true); // FORZA LO SCHERMO ALLA NORMALITA' (DARK MODE)
+      stopAlarmAudio();          // Spegne AP_ENABLE -> attende 20ms -> ES8311 sleep -> uninstall I2S
+      tft.invertDisplay(true);   // FORZA LO SCHERMO ALLA NORMALITA' (DARK MODE)
       wasCritical = false;
     }
   }
 
-  // Animazione LED WS2812
-  if (isStale) {
-    float wave = (sin(now / 300.0) + 1.0) / 2.0; 
-    int brightness = (int)(wave * 255.0);
-    ledSetColor(brightness, 0, brightness); // Viola
-    lastStaticLedGlucose = -1;
+  // Animazione LED WS2812 (spenta quando screenIsOn == false e non in allarme attivo)
+  if (!screenIsOn && !(isCritical && !isSnoozed)) {
+    if (lastStaticLedGlucose != -99) {
+      ledSetColor(0, 0, 0);
+      lastStaticLedGlucose = -99;
+    }
+  } else if (isStale) {
+    static unsigned long lastStaleLedMs = 0;
+    if (now - lastStaleLedMs >= 50UL) {
+      lastStaleLedMs = now;
+      float wave = (sin(now / 300.0) + 1.0) / 2.0; 
+      int brightness = (int)(wave * 255.0);
+      ledSetColor(brightness, 0, brightness); // Viola
+      lastStaticLedGlucose = -1;
+    }
   } else if (isCritical) {
     if (isSnoozed) {
       if (lastStaticLedGlucose != -2) { // Usa -2 per indicare lo stato "rosso fisso"
@@ -2415,5 +2777,5 @@ void loop() {
     }
   }
 
-  delay(10);
+  delay(screenIsOn ? 10 : 25);
 }
